@@ -1,0 +1,164 @@
+#version 460 core
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#include "scene/cradle.glsl"
+
+struct Interval {
+    float lo;
+    float hi;
+};
+
+struct Voxel {
+    Interval x;
+    Interval y;
+    Interval z;
+    float t;
+    uint child_count;
+    uint children[8];
+    float f;
+    float dx;
+    float dy;
+    float dz;
+    float time_err;
+    float fast;
+    float debug;
+    float _pad;
+};
+
+layout(std430, binding = 0) readonly buffer VoxelBuffer {
+    Voxel voxels[];
+} g_voxels;
+
+layout(std430, binding = 1) readonly buffer QueueBuffer {
+    uint queueData[];
+} g_queue;
+
+layout(std430, binding = 2) readonly buffer MemoryBuffer {
+    uint uInputQueueCount;
+    uint start_of_empty_tape;
+    uint uNextVoxelSlot;
+    uint tape_capacity;
+    uint voxel_capacity;
+    uint _memPad[3];
+} g_mem;
+
+layout(std430, binding = 3) readonly buffer TapeBuffer {
+    uint tapeRaw[];
+} g_tapes;
+
+layout(std430, binding = 8) readonly buffer ProcessedBuffer {
+    uint processedCount;
+    uint procPad[3];
+    uint processedVids[4096];
+} g_proc;
+
+layout(std140, binding = 4) uniform TsiUniforms {
+    float uTime;
+    float uDt;
+    float uDelta;
+    float uEpsilon;
+    uvec2 uResolution;
+    uint uLocalSubdiv;
+    uint uFlags;
+    uint uInputQueueCount;
+    uint uQueueCap;
+    uint _uboPad0;
+    uint _uboPad1;
+    mat4 uView;
+};
+
+layout(rgba32f, binding = 0) uniform image2D uOutput;
+
+const uint kFlagHighlightUpdates = 2u;
+const float kTraceEps = 0.002;
+const float kSceneFar = 24.0;
+
+vec3 EstimateNormalScene(vec3 p, float tnow) {
+    const float e = 0.001;
+    vec2 h = vec2(e, 0.0);
+    float dx = GetDist(p + vec3(h.x, h.y, h.y), tnow) -
+               GetDist(p - vec3(h.x, h.y, h.y), tnow);
+    float dy = GetDist(p + vec3(h.y, h.x, h.y), tnow) -
+               GetDist(p - vec3(h.y, h.x, h.y), tnow);
+    float dz = GetDist(p + vec3(h.y, h.y, h.x), tnow) -
+               GetDist(p - vec3(h.y, h.y, h.x), tnow);
+    return normalize(vec3(dx, dy, dz));
+}
+
+vec3 ShadeScene(vec3 ro, vec3 rd, float tHit, float timeNow) {
+    vec3 p = ro + rd * tHit;
+    vec3 n = EstimateNormalScene(p, timeNow);
+    vec3 lightDir = normalize(vec3(0.4, 0.7, -0.2));
+    float diff = max(dot(n, lightDir), 0.0);
+    float hemi = 0.5 + 0.5 * n.y;
+    return vec3(0.25, 0.35, 0.55) * hemi + vec3(1.0, 0.75, 0.45) * diff;
+}
+
+bool SphereTraceScene(vec3 ro, vec3 rd, float timeNow, out float tHit) {
+    float t = 0.001;
+    for (int i = 0; i < 128; ++i) {
+        vec3 p = ro + rd * t;
+        float d = GetDist(p, timeNow);
+        if (d < kTraceEps) {
+            tHit = t;
+            return true;
+        }
+        t += d;
+        if (t > kSceneFar) {
+            break;
+        }
+    }
+    tHit = kSceneFar;
+    return false;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 res = ivec2(uResolution);
+    if (any(greaterThanEqual(pixel, res))) {
+        return;
+    }
+
+    vec2 uv = (vec2(pixel) + vec2(0.5)) / vec2(res);
+    vec2 ndc = uv * 2.0 - 1.0;
+
+    vec4 wn = uView * vec4(ndc, -1.0, 1.0);
+    vec4 wf = uView * vec4(ndc, 1.0, 1.0);
+    wn /= wn.w;
+    wf /= wf.w;
+    vec3 ro = wn.xyz;
+    vec3 rd = normalize(wf.xyz - ro);
+
+    float tHit = kSceneFar;
+    bool hitS = SphereTraceScene(ro, rd, uTime, tHit);
+    vec3 color = vec3(0.04, 0.045, 0.08);
+    if (hitS) {
+        color = ShadeScene(ro, rd, tHit, uTime);
+        color = pow(color, vec3(0.4545));
+    }
+
+    if ((uFlags & kFlagHighlightUpdates) != 0u && hitS) {
+        vec3 pHit = ro + rd * tHit;
+        const vec3 kBoundsSlack = vec3(0.0005);
+        bool inUpdated = false;
+        uint nList = min(g_proc.processedCount, 512u);
+        for (uint i = 0u; i < nList; ++i) {
+            uint vid = g_proc.processedVids[i];
+            if (vid >= g_mem.voxel_capacity) {
+                continue;
+            }
+            Voxel vx = g_voxels.voxels[vid];
+            vec3 mn = vec3(vx.x.lo, vx.y.lo, vx.z.lo) - kBoundsSlack;
+            vec3 mx = vec3(vx.x.hi, vx.y.hi, vx.z.hi) + kBoundsSlack;
+            if (all(greaterThanEqual(pHit, mn)) && all(lessThanEqual(pHit, mx))) {
+                inUpdated = true;
+                break;
+            }
+        }
+        if (inUpdated) {
+            color = mix(color, vec3(0.95, 0.08, 0.06), 0.68);
+        }
+    }
+
+    imageStore(uOutput, pixel, vec4(color, 1.0));
+}

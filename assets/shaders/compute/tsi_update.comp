@@ -1,0 +1,214 @@
+#version 460 core
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "math/interval.glsl"
+#include "scene/cradle.glsl"
+
+struct Voxel {
+    Interval x;
+    Interval y;
+    Interval z;
+    float t;
+    uint child_count;
+    uint children[8];
+    float f;
+    float dx;
+    float dy;
+    float dz;
+    float time_err;
+    float fast;
+    float debug;
+    float _pad;
+};
+
+layout(std430, binding = 0) buffer VoxelBuffer {
+    Voxel voxels[];
+} g_voxels;
+
+layout(std430, binding = 1) buffer QueueInBuffer {
+    uint queueIn[];
+} g_qin;
+
+layout(std430, binding = 2) buffer MemoryBuffer {
+    uint uInputQueueCount;
+    uint start_of_empty_tape;
+    uint uNextVoxelSlot;
+    uint tape_capacity;
+    uint voxel_capacity;
+    uint _memPad[3];
+} g_mem;
+
+layout(std430, binding = 3) buffer TapeBuffer {
+    uint tapeRaw[];
+} g_tapes;
+
+layout(std430, binding = 5) buffer TsiStatsBuffer {
+    uint uVoxelsProcessed;
+    uint uOverEpsilon;
+    uint uSplits;
+    uint _statsPad;
+} g_stats;
+
+layout(std430, binding = 6) buffer QueueOutBuffer {
+    uint queueOut[];
+} g_qout;
+
+layout(std430, binding = 7) buffer QueueAtomic {
+    uint outQueueCount;
+} g_qatomic;
+
+layout(std430, binding = 8) buffer ProcessedBuffer {
+    uint processedCount;
+    uint procPad[3];
+    uint processedVids[4096];
+} g_proc;
+
+layout(std140, binding = 4) uniform TsiUniforms {
+    float uTime;
+    float uDt;
+    float uDelta;
+    float uEpsilon;
+    uvec2 uResolution;
+    uint uLocalSubdiv;
+    uint uFlags;
+    uint uInputQueueCount;
+    uint uQueueCap;
+    uint _uboPad0;
+    uint _uboPad1;
+    mat4 uView;
+};
+
+const uint kFlagFullUpdate = 1u;
+
+void OctantInterval(Interval ix, Interval iy, Interval iz, uint oct, out Interval ox,
+                    out Interval oy, out Interval oz) {
+    float mx = 0.5 * (ix.lo + ix.hi);
+    float my = 0.5 * (iy.lo + iy.hi);
+    float mz = 0.5 * (iz.lo + iz.hi);
+    bool hx = (oct & 1u) != 0u;
+    bool hy = (oct & 2u) != 0u;
+    bool hz = (oct & 4u) != 0u;
+    ox = hx ? Interval(mx, ix.hi) : Interval(ix.lo, mx);
+    oy = hy ? Interval(my, iy.hi) : Interval(iy.lo, my);
+    oz = hz ? Interval(mz, iz.hi) : Interval(iz.lo, mz);
+}
+
+void PushOut(uint id) {
+    uint s = atomicAdd(g_qatomic.outQueueCount, 1u);
+    if (s < uQueueCap) {
+        g_qout.queueOut[s] = id;
+    }
+}
+
+void GetDistBounds(Interval ix, Interval iy, Interval iz, float tLo, float tHi,
+                   int n, out float oLo, out float oHi) {
+    oLo = 1e10;
+    oHi = -1e10;
+    n = clamp(n, 1, 32);
+    const int nt = 2;
+    for (int kk = 0; kk < n; ++kk) {
+        float pz = mix(iz.lo, iz.hi, (float(kk) + 0.5) / float(n));
+        for (int jj = 0; jj < n; ++jj) {
+            float py = mix(iy.lo, iy.hi, (float(jj) + 0.5) / float(n));
+            for (int ii = 0; ii < n; ++ii) {
+                float px = mix(ix.lo, ix.hi, (float(ii) + 0.5) / float(n));
+                for (int it = 0; it < nt; ++it) {
+                    float tm = mix(tLo, tHi, float(it) / float(nt - 1));
+                    float d = GetDist(vec3(px, py, pz), tm);
+                    oLo = min(oLo, d);
+                    oHi = max(oHi, d);
+                }
+            }
+        }
+    }
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint inCnt = max(max(uInputQueueCount, g_mem.uInputQueueCount), 1u);
+    if (tid >= inCnt) {
+        return;
+    }
+
+    uint vid = g_qin.queueIn[tid];
+    if (vid >= g_mem.voxel_capacity) {
+        return;
+    }
+
+    Voxel vox = g_voxels.voxels[vid];
+
+    float tLo = uTime;
+    float tHi = uTime + max(uDt, 0.0);
+
+    Interval iTime = Interval(tLo, tHi);
+    Interval iPhase = IMul(IAdd(iTime, IScalar(1.5)), IScalar(3.0));
+    Interval iSinPhase = ISin(iPhase);
+
+    int n = int(uLocalSubdiv);
+    if (n < 1) {
+        n = 1;
+    }
+    if ((uFlags & kFlagFullUpdate) == 0u) {
+        n = max(n / 2, 2);
+    }
+    n = min(n, 32);
+
+    float fLo;
+    float fHi;
+    GetDistBounds(vox.x, vox.y, vox.z, tLo, tHi, n, fLo, fHi);
+
+    float span = fHi - fLo;
+    float minw =
+        min(vox.x.hi - vox.x.lo, min(vox.y.hi - vox.y.lo, vox.z.hi - vox.z.lo));
+
+    g_voxels.voxels[vid].f = 0.5 * (fLo + fHi);
+    g_voxels.voxels[vid].time_err = span;
+    g_voxels.voxels[vid].fast = IDiameter(iSinPhase);
+
+    bool over = span > uEpsilon;
+    g_voxels.voxels[vid].debug = over ? 1.0 : 0.0;
+
+    atomicAdd(g_stats.uVoxelsProcessed, 1u);
+    if (over) {
+        atomicAdd(g_stats.uOverEpsilon, 1u);
+    }
+
+    bool canSplit = over && (vox.child_count == 0u) && (minw > uDelta * 2.0);
+
+    if (canSplit) {
+        uint base = atomicAdd(g_mem.uNextVoxelSlot, 8u);
+        if (base + 8u <= g_mem.voxel_capacity) {
+            atomicAdd(g_stats.uSplits, 1u);
+            for (uint b = 0u; b < 8u; ++b) {
+                Interval ox, oy, oz;
+                OctantInterval(vox.x, vox.y, vox.z, b, ox, oy, oz);
+                uint cid = base + b;
+                g_voxels.voxels[cid].x = ox;
+                g_voxels.voxels[cid].y = oy;
+                g_voxels.voxels[cid].z = oz;
+                g_voxels.voxels[cid].t = vox.t;
+                g_voxels.voxels[cid].child_count = 0u;
+                for (int k = 0; k < 8; ++k) {
+                    g_voxels.voxels[cid].children[k] = 0u;
+                }
+                g_voxels.voxels[cid].f = 0.0;
+                g_voxels.voxels[cid].time_err = 0.0;
+                g_voxels.voxels[cid].debug = 0.0;
+                g_voxels.voxels[vid].children[b] = cid;
+                PushOut(cid);
+            }
+            g_voxels.voxels[vid].child_count = 8u;
+        }
+    } else if (over && (vox.child_count == 8u)) {
+        for (uint b = 0u; b < 8u; ++b) {
+            PushOut(vox.children[b]);
+        }
+    }
+
+    if (over) {
+        uint slot = atomicAdd(g_proc.processedCount, 1u);
+        if (slot < 4096u) {
+            g_proc.processedVids[slot] = vid;
+        }
+    }
+}
