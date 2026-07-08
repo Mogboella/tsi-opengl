@@ -1,5 +1,5 @@
 # TemporalSetInversion-OpenGL
-An OpenGL implementation of Temporal Set Inversion, demonstrating the Newton's cradle scene using GPU compute shaders.
+An OpenGL implementation of [Temporal Set Inversion](https://github.com/cryvosh/TemporalSetInversion), demonstrating the Newton's cradle scene using GPU compute shaders.
 
 ## Prerequisites
 
